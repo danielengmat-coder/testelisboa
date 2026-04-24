@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="pt-PT">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>G30 Inteligência Automotiva</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        /* Custom scrollbar para o Kanban */
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background-color: #cbd5e1; border-radius: 20px; }
+        /* Animações baseadas no tailwind-animate */
+        .animate-in { animation: fadeIn 0.3s ease-in-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    </style>
+</head>
+<body class="bg-slate-50 font-sans h-screen flex overflow-hidden">
+
+    <!-- Container da Aplicação -->
+    <div id="app" class="flex h-screen w-full"></div>
+
+    <!-- Modais -->
+    <div id="modals-container"></div>
+
+    <!-- Script Principal (Módulos) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-auth.js";
+        import { getFirestore, collection, onSnapshot, doc, setDoc } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore.js";
+
+        // --- CONSTANTES & CONFIGURAÇÕES ---
+        const COLORS = {
+            techOrange: '#FF7500',
+            techOrangeHover: '#E66A00',
+            trustBlack: '#192325',
+            innovationWhite: '#ECECEE'
+        };
+
+        const firebaseConfig = typeof window.__firebase_config !== 'undefined' ? JSON.parse(window.__firebase_config) : {};
+        const appId = typeof window.__app_id !== 'undefined' ? window.__app_id : 'g30-management-app';
+
+        let app = null;
+        let auth = null;
+        let db = null;
+
+        try {
+            app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+            db = getFirestore(app);
+        } catch (e) {
+            console.warn("Firebase não inicializado ou configuração ausente.");
+        }
+
+        // --- ESTADO GLOBAL DA APLICAÇÃO ---
+        const state = {
+            user: null,
+            role: 'Gestor',
+            currentView: 'dashboard',
+            activeProject: null,
+            projects: [],
+            activities: [],
+            loading: true,
+            isProjectModalOpen: false,
+            isActivityModalOpen: false,
+            editingActivity: null,
+            activityFormState: {},
+            ganttFilter: 'ALL',
+            kanbanFilter: 'ALL'
+        };
+
+        // --- UTILITÁRIOS ---
+        const generateId = () => Math.random().toString(36).substr(2, 9).toUpperCase();
+        const formatDate = (dateStr) => dateStr ? new Date(dateStr).toLocaleDateString('pt-PT', { timeZone: 'UTC' }) : '-';
+        const determineCompletedStatus = (endDate, plannedDate) => {
+            if (!endDate || !plannedDate) return 'Concluído';
+            return endDate > plannedDate ? 'Concluído com atraso' : 'Concluído';
+        };
+
+        // --- LÓGICA DE DADOS E MÉTRICAS ---
+        function getEnrichedProjects() {
+            return state.projects.map(proj => {
+                const projActivities = state.activities.filter(a => a.projectId === proj.id);
+                const totalTasks = projActivities.length;
+                const tasksCompleted = projActivities.filter(a => a.status === 'Concluído' || a.status === 'Concluído com atraso').length;
+                const tasksInProgress = projActivities.filter(a => a.status === 'Em andamento').length;
+                const tasksLate = projActivities.filter(a => a.status === 'Atrasado').length;
+                
+                const totalPlannedValue = projActivities.reduce((acc, a) => acc + (Number(a.plannedValue) || 0), 0) || Number(proj.plannedValue || 0);
+                const totalSpentValue = projActivities.reduce((acc, a) => acc + (Number(a.spentValue) || 0), 0);
+                const budgetDeviation = totalSpentValue - totalPlannedValue;
+                const avgProgress = totalTasks > 0 ? projActivities.reduce((acc, a) => acc + (Number(a.progress) || 0), 0) / totalTasks : 0;
+
+                return {
+                    ...proj, totalTasks, tasksCompleted, tasksInProgress, tasksLate,
+                    calculatedPlannedValue: totalPlannedValue, calculatedSpentValue: totalSpentValue,
+                    budgetDeviation, actualProgress: avgProgress
+                };
+            });
+        }
+
+        // --- INICIALIZAÇÃO FIREBASE ---
+        if (auth) {
+            if (typeof window.__initial_auth_token !== 'undefined' && window.__initial_auth_token) {
+                signInWithCustomToken(auth, window.__initial_auth_token).catch(console.error);
+            } else {
+                signInAnonymously(auth).catch(console.error);
+            }
+
+            onAuthStateChanged(auth, (user) => {
+                state.user = user;
+                if (!user) return;
+                
+                if (db) {
+                    const projectsRef = collection(db, 'artifacts', appId, 'public', 'data', 'g30_projects');
+                    const activitiesRef = collection(db, 'artifacts', appId, 'public', 'data', 'g30_activities');
+
+                    onSnapshot(projectsRef, (snapshot) => {
+                        state.projects = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                        renderApp();
+                    }, console.error);
+
+                    onSnapshot(activitiesRef, (snapshot) => {
+                        state.activities = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                        state.loading = false;
+                        renderApp();
+                    }, console.error);
+                }
+            });
+        } else {
+            // Fallback caso não tenha Firebase configurado (para visualização estática)
+            setTimeout(() => { state.loading = false; renderApp(); }, 1000);
+        }
+
+        // --- EVENTOS GLOBAIS EXPOSTOS PARA O HTML ---
+        window.appActions = {
+            setView: (view) => { state.currentView = view; renderApp(); },
+            setRole: (role) => { state.role = role; renderApp(); },
+            setGanttFilter: (val) => { state.ganttFilter = val; renderApp(); },
+            setKanbanFilter: (val) => { state.kanbanFilter = val; renderApp(); },
+            openProjectModal: () => { state.isProjectModalOpen = true; renderModals(); },
+            closeProjectModal: () => { state.isProjectModalOpen = false; renderModals(); },
+            openActivityModal: (actId = null, projId = null) => { 
+                if (projId) state.activeProject = state.projects.find(p => p.id === projId);
+                state.editingActivity = actId ? state.activities.find(a => a.id === actId) : null;
+                
+                state.activityFormState = {
+                    plannedStart: state.editingActivity?.plannedStart || '',
+                    plannedEnd: state.editingActivity?.plannedEnd || '',
+                    plannedDays: state.editingActivity?.plannedDays || '',
+                    progress: state.editingActivity?.progress || 0,
+                    status: state.editingActivity?.status || 'Não iniciado',
+                    actualStart: state.editingActivity?.actualStart || '',
+                    actualEnd: state.editingActivity?.actualEnd || ''
+                };
+                
+                state.isActivityModalOpen = true; 
+                renderModals(); 
+            },
+            closeActivityModal: () => { state.isActivityModalOpen = false; state.editingActivity = null; renderModals(); },
+            viewProject: (id) => { state.activeProject = state.projects.find(p => p.id === id); state.currentView = 'projectDetails'; renderApp(); },
+            handleActivityFormChange: (el) => {
+                const name = el.name;
+                const value = el.value;
+                let newState = { ...state.activityFormState, [name]: value };
+                const todayStr = new Date().toISOString().split('T')[0];
+
+                if (name === 'plannedStart' || name === 'plannedEnd') {
+                    const start = name === 'plannedStart' ? value : newState.plannedStart;
+                    const end = name === 'plannedEnd' ? value : newState.plannedEnd;
+                    if (start && end) {
+                        const diffTime = new Date(end) - new Date(start);
+                        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
+                        newState.plannedDays = diffDays > 0 ? diffDays : 0;
+                    }
+                    if (newState.progress === 100 && newState.actualEnd) {
+                        newState.status = determineCompletedStatus(newState.actualEnd, end);
+                    }
+                }
+
+                if (name === 'progress') {
+                    const prog = Number(value);
+                    if (prog === 100) {
+                        const finalEndDate = newState.actualEnd || todayStr;
+                        newState.actualEnd = finalEndDate;
+                        if (!newState.actualStart) newState.actualStart = todayStr;
+                        newState.status = determineCompletedStatus(finalEndDate, newState.plannedEnd);
+                    } else if (prog > 0 && prog < 100) {
+                        newState.status = 'Em andamento';
+                        newState.actualEnd = '';
+                        if (!newState.actualStart) newState.actualStart = todayStr;
+                    } else if (prog === 0) {
+                        newState.status = 'Não iniciado';
+                    }
+                }
+
+                if (name === 'actualEnd' && value) {
+                    newState.progress = 100;
+                    if (!newState.actualStart) newState.actualStart = todayStr;
+                    newState.status = determineCompletedStatus(value, newState.plannedEnd);
+                }
+
+                state.activityFormState = newState;
+                renderModals();
+            },
+            saveProject: async (e) => {
+                e.preventDefault();
+                if (state.role !== 'Gestor') return;
+                const formData = new FormData(e.target);
+                const newProject = {
+                    code: `PRJ-${generateId()}`,
+                    name: formData.get('name'),
+                    description: formData.get('description'),
+                    owner: formData.get('owner'),
+                    priority: formData.get('priority'),
+                    plannedStart: formData.get('plannedStart'),
+                    plannedEnd: formData.get('plannedEnd'),
+                    plannedValue: Number(formData.get('plannedValue') || 0),
+                    createdAt: new Date().toISOString()
+                };
+
+                if (db) {
+                    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'g30_projects', newProject.code), newProject);
+                } else {
+                    newProject.id = newProject.code;
+                    state.projects.push(newProject); // Mock local
+                }
+                window.appActions.closeProjectModal();
+                renderApp();
+            },
+            saveActivity: async (e) => {
+                e.preventDefault();
+                const formData = new FormData(e.target);
+                const actId = state.editingActivity?.id || `ACT-${generateId()}`;
+                
+                const activityData = {
+                    projectId: state.activeProject.id,
+                    projectCode: state.activeProject.code || state.activeProject.id,
+                    projectName: state.activeProject.name,
+                    name: formData.get('name') || state.editingActivity?.name,
+                    assignee: formData.get('assignee') || state.editingActivity?.assignee,
+                    plannedStart: state.activityFormState.plannedStart,
+                    plannedEnd: state.activityFormState.plannedEnd,
+                    plannedDays: Number(state.activityFormState.plannedDays),
+                    status: state.activityFormState.status,
+                    progress: Number(state.activityFormState.progress),
+                    actualStart: state.activityFormState.actualStart,
+                    actualEnd: state.activityFormState.actualEnd,
+                    plannedValue: Number(formData.get('plannedValue') || state.editingActivity?.plannedValue || 0),
+                    spentValue: Number(formData.get('spentValue') || state.editingActivity?.spentValue || 0),
+                };
+
+                if (state.role === 'Executor' && state.editingActivity) {
+                    delete activityData.name;
+                    delete activityData.assignee;
+                    delete activityData.plannedStart;
+                    delete activityData.plannedEnd;
+                    delete activityData.plannedDays;
+                    delete activityData.plannedValue;
+                }
+
+                if (db) {
+                    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'g30_activities', actId), activityData, { merge: true });
+                } else {
+                    activityData.id = actId;
+                    const idx = state.activities.findIndex(a => a.id === actId);
+                    if (idx >= 0) state.activities[idx] = { ...state.activities[idx], ...activityData };
+                    else state.activities.push(activityData);
+                }
+                
+                window.appActions.closeActivityModal();
+                renderApp();
+            },
+            exportCSV: () => {
+                const enriched = getEnrichedProjects();
+                const headers = ['Cod_Projeto', 'Nome_Projeto', 'Prioridade', 'Dono_Projeto', 'Progresso_Projeto', 'ID_Atividade', 'Nome_Tarefa', 'Responsavel_Ativ', 'Status', 'Finalizado_Perc', 'Inicio_Planejado', 'Fim_Planejado', 'Dias_Planejados', 'Inicio_Real', 'Fim_Real', 'Valor_Previsto', 'Valor_Gasto'];
+                const rows = state.activities.map(act => {
+                    const proj = enriched.find(p => p.id === act.projectId) || {};
+                    return [
+                        proj.code || act.projectId, `"${proj.name || ''}"`, proj.priority || '', `"${proj.owner || ''}"`,
+                        Math.round(proj.actualProgress || 0) + '%', act.id, `"${act.name}"`, `"${act.assignee}"`, act.status,
+                        (act.progress || 0) + '%', act.plannedStart || '', act.plannedEnd || '', act.plannedDays || 0,
+                        act.actualStart || '', act.actualEnd || '', act.plannedValue || 0, act.spentValue || 0
+                    ].join(',');
+                });
+                
+                const csvContent = "data:text/csv;charset=utf-8," + [headers.join(','), ...rows].join('\n');
+                const encodedUri = encodeURI(csvContent);
+                const link = document.createElement("a");
+                link.setAttribute("href", encodedUri);
+                link.setAttribute("download", "G30_Relatorio_Demandas.csv");
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+            }
+        };
+
+        // --- COMPONENTES UI (TEMPLATE STRINGS) ---
+        const StatusBadge = (status) => {
+            const colors = {
+                'Concluído': 'bg-green-100 text-green-800',
+                'Concluído com atraso': 'bg-emerald-100 text-emerald-800',
+                'Em andamento': 'bg-[#FF7500]/20 text-[#E66A00]',
+                'Atrasado': 'bg-red-100 text-red-800',
+                'Não iniciado': 'bg-gray-100 text-gray-800',
+            };
+            return `<span class="px-2 py-1 rounded-full text-xs font-bold ${colors[status] || colors['Não iniciado']}">${status}</span>`;
+        };
+
+        // --- RENDERIZADORES ---
+        function renderDashboard() {
+            const enriched = getEnrichedProjects();
+            const totalProjects = enriched.length;
+            const globalHealth = totalProjects > 0 ? enriched.reduce((acc, p) => acc + p.actualProgress, 0) / totalProjects : 0;
+            const globalBudgetDeviation = enriched.reduce((acc, p) => acc + p.budgetDeviation, 0);
+            const lateTasks = enriched.reduce((acc, p) => acc + p.tasksLate, 0);
+
+            const ganttActs = state.ganttFilter === 'ALL' ? state.activities : state.activities.filter(a => a.projectId === state.ganttFilter);
+            let minTime = Infinity, maxTime = -Infinity;
+            const parsedActs = ganttActs.map(act => {
+                const s = new Date(act.actualStart || act.plannedStart || Date.now()).getTime();
+                const e = new Date(act.actualEnd || act.plannedEnd || Date.now() + 86400000).getTime();
+                if (s < minTime) minTime = s;
+                if (e > maxTime) maxTime = e;
+                return { ...act, startT: s, endT: e, isLate: act.status === 'Atrasado' || act.status === 'Concluído com atraso' };
+            });
+
+            const totalDuration = maxTime !== -Infinity ? Math.max(86400000, maxTime - minTime) : 86400000;
+            const totalDaysGantt = Math.ceil(totalDuration / 86400000) + 2;
+            const startOffset = minTime - 86400000;
+
+            let ganttHtml = '';
+            if (parsedActs.length === 0) {
+                ganttHtml = `<p class="text-slate-500 text-sm text-center py-4">Nenhuma atividade registada.</p>`;
+            } else {
+                ganttHtml = `
+                    <div class="min-w-[800px] relative mt-4">
+                        <div class="flex mb-2 border-b border-[#ECECEE] pb-2">
+                            <div class="w-1/4 shrink-0 font-bold text-xs text-slate-400 uppercase tracking-wider pl-2">Atividade</div>
+                            <div class="w-3/4 relative h-4">
+                                <span class="absolute left-0 text-xs font-semibold text-slate-500">${new Date(minTime).toLocaleDateString('pt-PT')}</span>
+                                <span class="absolute right-0 text-xs font-semibold text-slate-500">${new Date(maxTime).toLocaleDateString('pt-PT')}</span>
+                            </div>
+                        </div>
+                        <div class="space-y-3 pt-2">
+                            ${parsedActs.map(act => {
+                                const leftPerc = ((act.startT - startOffset) / (totalDaysGantt * 86400000)) * 100;
+                                const widthPerc = Math.max(1, ((act.endT - act.startT) / (totalDaysGantt * 86400000)) * 100); 
+                                return `
+                                <div class="flex items-center text-sm group">
+                                    <div class="w-1/4 shrink-0 pr-4 truncate font-bold text-[#192325] text-xs">
+                                        <span class="text-slate-400 mr-2">${act.progress}%</span>${act.name}
+                                    </div>
+                                    <div class="w-3/4 relative h-8 bg-slate-50 rounded-md border border-[#ECECEE] flex items-center">
+                                        <div class="absolute h-5 rounded-md shadow-sm transition-all flex items-center px-2 overflow-hidden ${act.isLate ? 'bg-red-500' : 'bg-[#FF7500]'}"
+                                             style="left: ${leftPerc}%; width: ${widthPerc}%"
+                                             title="${act.name}">
+                                             ${widthPerc > 10 ? `<span class="text-[10px] text-white font-bold truncate leading-none">${act.status}</span>` : ''}
+                                        </div>
+                                    </div>
+                                </div>`;
+                            }).join('')}
+                        </div>
+                    </div>`;
+            }
+
+            return `
+            <div class="space-y-6 animate-in">
+                <h2 class="text-2xl font-bold text-[#192325]">Visão Executiva (Dashboard)</h2>
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                    <div class="bg-white p-6 rounded-xl border border-[#ECECEE] shadow-sm">
+                        <div class="flex justify-between items-start">
+                            <div><p class="text-sm font-medium text-slate-500">Projetos Ativos</p><p class="text-3xl font-bold text-[#192325] mt-1">${totalProjects}</p></div>
+                            <div class="p-3 bg-[#ECECEE] rounded-lg text-[#192325]"><i data-lucide="folder-kanban"></i></div>
+                        </div>
+                    </div>
+                    <div class="bg-white p-6 rounded-xl border border-[#ECECEE] shadow-sm">
+                        <div class="flex justify-between items-start">
+                            <div><p class="text-sm font-medium text-slate-500">Health Score Global</p><p class="text-3xl font-bold text-[#192325] mt-1">${globalHealth.toFixed(1)}%</p></div>
+                            <div class="p-3 bg-[#FF7500]/10 rounded-lg text-[#FF7500]"><i data-lucide="bar-chart-3"></i></div>
+                        </div>
+                        <div class="w-full bg-[#ECECEE] rounded-full h-2 mt-4">
+                            <div class="h-2 rounded-full bg-[#FF7500]" style="width: ${globalHealth}%"></div>
+                        </div>
+                    </div>
+                    <div class="bg-white p-6 rounded-xl border border-[#ECECEE] shadow-sm">
+                        <div class="flex justify-between items-start">
+                            <div><p class="text-sm font-medium text-slate-500">Tarefas em Atraso</p><p class="text-3xl font-bold text-red-600 mt-1">${lateTasks}</p></div>
+                            <div class="p-3 bg-red-50 rounded-lg text-red-600"><i data-lucide="alert-triangle"></i></div>
+                        </div>
+                    </div>
+                    <div class="bg-white p-6 rounded-xl border border-[#ECECEE] shadow-sm">
+                        <div class="flex justify-between items-start">
+                            <div><p class="text-sm font-medium text-slate-500">Desvio Orçamental</p><p class="text-3xl font-bold mt-1 ${globalBudgetDeviation > 0 ? 'text-red-600' : 'text-green-600'}">€ ${globalBudgetDeviation.toLocaleString('pt-PT')}</p></div>
+                            <div class="p-3 bg-slate-50 rounded-lg text-slate-600"><i data-lucide="euro"></i></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="bg-white rounded-xl border border-[#ECECEE] shadow-sm flex flex-col overflow-hidden">
+                    <div class="p-6 border-b border-[#ECECEE] flex justify-between items-center bg-slate-50">
+                        <h3 class="text-lg font-bold text-[#192325] flex items-center gap-2"><i data-lucide="calendar-days" class="text-[#FF7500] w-5 h-5"></i> Gantt de Execução</h3>
+                        <div class="flex items-center gap-2">
+                            <i data-lucide="filter" class="text-slate-400 w-4 h-4"></i>
+                            <select onchange="window.appActions.setGanttFilter(this.value)" class="text-sm border border-slate-300 rounded-lg p-2 outline-none font-semibold text-[#192325]">
+                                <option value="ALL" ${state.ganttFilter === 'ALL' ? 'selected' : ''}>Todos os Projetos</option>
+                                ${state.projects.map(p => `<option value="${p.id}" ${state.ganttFilter === p.id ? 'selected' : ''}>${p.code || p.id} - ${p.name}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+                    <div class="p-4 overflow-x-auto">${ganttHtml}</div>
+                </div>
+            </div>`;
+        }
+
+        function renderProjects() {
+            const enriched = getEnrichedProjects();
+            return `
+            <div class="space-y-6 animate-in">
+                <div class="flex justify-between items-center">
+                    <h2 class="text-2xl font-bold text-[#192325]">Gestão de Projetos</h2>
+                    ${state.role === 'Gestor' ? `<button onclick="window.appActions.openProjectModal()" class="text-white px-4 py-2 rounded-lg font-bold flex items-center gap-2 bg-[#FF7500] hover:bg-[#E66A00]"><i data-lucide="plus" class="w-4 h-4"></i> Novo Projeto</button>` : ''}
+                </div>
+                <div class="bg-white rounded-xl border border-[#ECECEE] shadow-sm overflow-hidden">
+                    <table class="min-w-full divide-y divide-[#ECECEE]">
+                        <thead class="bg-[#ECECEE]/50">
+                            <tr>
+                                <th class="px-6 py-3 text-left text-xs font-bold text-[#192325] uppercase">Código / Nome</th>
+                                <th class="px-6 py-3 text-left text-xs font-bold text-[#192325] uppercase">Responsável</th>
+                                <th class="px-6 py-3 text-left text-xs font-bold text-[#192325] uppercase">Progresso</th>
+                                <th class="px-6 py-3 text-left text-xs font-bold text-[#192325] uppercase">Saúde</th>
+                                <th class="px-6 py-3 text-right text-xs font-bold text-[#192325] uppercase">Ações</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-[#ECECEE]">
+                            ${enriched.map(proj => `
+                            <tr class="hover:bg-slate-50">
+                                <td class="px-6 py-4">
+                                    <div class="text-sm font-bold text-[#192325]">${proj.name}</div>
+                                    <div class="text-xs text-slate-500">${proj.code || proj.id} • Prioridade: ${proj.priority}</div>
+                                </td>
+                                <td class="px-6 py-4 text-sm text-slate-600">${proj.owner}</td>
+                                <td class="px-6 py-4">
+                                    <div class="flex items-center gap-2">
+                                        <div class="w-24 bg-[#ECECEE] rounded-full h-2"><div class="h-2 rounded-full bg-[#FF7500]" style="width: ${proj.actualProgress}%"></div></div>
+                                        <span class="text-xs font-semibold text-[#192325]">${Math.round(proj.actualProgress)}%</span>
+                                    </div>
+                                </td>
+                                <td class="px-6 py-4 text-sm text-slate-600">
+                                    <span class="text-green-600 font-bold">${proj.tasksCompleted}</span> /
+                                    <span class="font-bold text-[#FF7500] mx-1">${proj.tasksInProgress}</span> /
+                                    <span class="text-red-600 font-bold">${proj.tasksLate}</span>
+                                </td>
+                                <td class="px-6 py-4 text-right text-sm font-medium">
+                                    <button onclick="window.appActions.viewProject('${proj.id}')" class="text-[#FF7500] hover:underline font-bold flex items-center justify-end gap-1 w-full">Detalhes <i data-lucide="chevron-right" class="w-4 h-4"></i></button>
+                                </td>
+                            </tr>
+                            `).join('')}
+                            ${enriched.length === 0 ? '<tr><td colspan="5" class="p-8 text-center text-slate-500 font-medium">Nenhum projeto estratégico registado.</td></tr>' : ''}
+                        </tbody>
+                    </table>
+                </div>
+            </div>`;
+        }
+
+        function renderProjectDetails() {
+            if (!state.activeProject) return '';
+            const projActivities = state.activities.filter(a => a.projectId === state.activeProject.id);
+            const ap = state.activeProject;
+            // Cálculo manual de custo real para a visualização
+            const calcSpent = projActivities.reduce((acc, a) => acc + (Number(a.spentValue) || 0), 0);
+
+            return `
+            <div class="space-y-6 animate-in">
+                <div class="flex items-center gap-4">
+                    <button onclick="window.appActions.setView('projects')" class="text-slate-500 hover:text-[#192325] font-semibold">← Voltar</button>
+                    <h2 class="text-2xl font-bold text-[#192325]">${ap.name}</h2>
+                    <span class="px-3 py-1 bg-[#ECECEE] text-[#192325] rounded-full text-xs font-bold border border-slate-200">${ap.code || ap.id}</span>
+                </div>
+                <div class="bg-white rounded-xl border border-[#ECECEE] shadow-sm p-6 grid grid-cols-2 md:grid-cols-4 gap-6">
+                    <div><p class="text-xs font-bold text-slate-400 uppercase">Período Planeado</p><p class="text-sm font-bold text-[#192325] mt-1 flex items-center gap-2"><i data-lucide="calendar-days" class="w-4 h-4 text-slate-400"></i> ${formatDate(ap.plannedStart)} a ${formatDate(ap.plannedEnd)}</p></div>
+                    <div><p class="text-xs font-bold text-slate-400 uppercase">Orçamento Previsto</p><p class="text-sm font-bold text-[#192325] mt-1">€ ${Number(ap.plannedValue || 0).toLocaleString('pt-PT')}</p></div>
+                    <div><p class="text-xs font-bold text-slate-400 uppercase">Custo Realizado</p><p class="text-sm font-bold text-[#192325] mt-1">€ ${calcSpent.toLocaleString('pt-PT')}</p></div>
+                    <div><p class="text-xs font-bold text-slate-400 uppercase">Responsável</p><p class="text-sm font-bold text-[#192325] mt-1 flex items-center gap-2"><i data-lucide="users" class="w-4 h-4 text-slate-400"></i> ${ap.owner}</p></div>
+                </div>
+                <div class="bg-white rounded-xl border border-[#ECECEE] shadow-sm overflow-hidden">
+                    <div class="p-4 border-b border-[#ECECEE] flex justify-between items-center bg-slate-50">
+                        <h3 class="font-bold text-[#192325]">Demandas & Atividades</h3>
+                        ${state.role === 'Gestor' ? `<button onclick="window.appActions.openActivityModal()" class="text-sm bg-white border border-[#ECECEE] hover:bg-slate-50 px-3 py-1.5 rounded-lg font-bold flex items-center gap-2"><i data-lucide="plus" class="w-4 h-4"></i> Adicionar Atividade</button>` : ''}
+                    </div>
+                    <table class="min-w-full divide-y divide-[#ECECEE]">
+                        <thead class="bg-white">
+                            <tr>
+                                <th class="px-6 py-3 text-left text-xs font-bold text-slate-400 uppercase">Tarefa</th>
+                                <th class="px-6 py-3 text-left text-xs font-bold text-slate-400 uppercase">Responsável</th>
+                                <th class="px-6 py-3 text-left text-xs font-bold text-slate-400 uppercase">Prazos</th>
+                                <th class="px-6 py-3 text-left text-xs font-bold text-slate-400 uppercase">Status</th>
+                                <th class="px-6 py-3 text-left text-xs font-bold text-slate-400 uppercase">Feito (%)</th>
+                                <th class="px-6 py-3 text-right text-xs font-bold text-slate-400 uppercase">Ações</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-[#ECECEE]">
+                            ${projActivities.map(act => `
+                            <tr class="hover:bg-slate-50">
+                                <td class="px-6 py-4 text-sm text-[#192325] font-bold">${act.name}</td>
+                                <td class="px-6 py-4 text-sm text-slate-600 font-medium">${act.assignee}</td>
+                                <td class="px-6 py-4 text-sm text-slate-600">${formatDate(act.plannedStart)} a ${formatDate(act.plannedEnd)}</td>
+                                <td class="px-6 py-4">${StatusBadge(act.status)}</td>
+                                <td class="px-6 py-4 text-sm font-bold text-[#192325]">${act.progress}%</td>
+                                <td class="px-6 py-4 text-right text-sm font-bold"><button onclick="window.appActions.openActivityModal('${act.id}')" class="text-[#FF7500] hover:underline">Atualizar</button></td>
+                            </tr>
+                            `).join('')}
+                            ${projActivities.length === 0 ? '<tr><td colspan="6" class="px-6 py-8 text-center text-slate-500 font-medium">Nenhuma atividade vinculada.</td></tr>' : ''}
+                        </tbody>
+                    </table>
+                </div>
+            </div>`;
+        }
+
+        function renderKanban() {
+            const filtered = state.kanbanFilter === 'ALL' ? state.activities : state.activities.filter(a => a.projectId === state.kanbanFilter);
+            const cols = ['Não iniciado', 'Em andamento', 'Concluído'];
+            
+            const renderCol = (col) => {
+                const acts = filtered.filter(a => a.status === col || (col === 'Concluído' && a.status === 'Concluído com atraso'));
+                return `
+                <div class="bg-[#ECECEE]/30 rounded-xl border border-[#ECECEE] p-4 flex flex-col h-full min-h-[500px]">
+                    <h3 class="font-bold text-[#192325] mb-4 flex items-center gap-2">
+                        ${col === 'Concluído' ? '<i data-lucide="check-circle-2" class="text-green-500 w-4 h-4"></i>' : col === 'Em andamento' ? '<i data-lucide="clock" class="text-[#FF7500] w-4 h-4"></i>' : '<i data-lucide="circle-dashed" class="text-slate-400 w-4 h-4"></i>'}
+                        ${col}
+                        <span class="ml-auto bg-white px-2 py-0.5 rounded-full text-xs font-bold text-slate-500 shadow-sm border border-slate-200">${acts.length}</span>
+                    </h3>
+                    <div class="space-y-3 flex-1 overflow-y-auto pr-1 custom-scrollbar">
+                        ${acts.map(act => {
+                            const proj = state.projects.find(p => p.id === act.projectId);
+                            return `
+                            <div onclick="window.appActions.openActivityModal('${act.id}', '${proj?.id}')" class="bg-white p-4 rounded-lg border border-[#ECECEE] shadow-sm hover:border-[#FF7500] hover:shadow-md cursor-pointer group">
+                                <div class="text-[10px] font-black uppercase tracking-wider mb-2 flex justify-between items-start text-[#FF7500]">
+                                    <span>${proj?.code || proj?.id || ''}</span>
+                                    ${act.status === 'Concluído com atraso' ? '<span class="text-red-500 bg-red-50 px-1 rounded">Atrasado</span>' : ''}
+                                </div>
+                                <div class="text-sm font-bold text-[#192325] mb-3 group-hover:text-[#FF7500]">${act.name}</div>
+                                <div class="flex justify-between items-center text-xs font-semibold text-slate-500">
+                                    <span class="flex items-center gap-1"><i data-lucide="users" class="w-3 h-3"></i> ${act.assignee}</span>
+                                    <span class="font-bold text-[#192325] bg-[#ECECEE] px-2 py-0.5 rounded-md">${act.progress}%</span>
+                                </div>
+                            </div>`;
+                        }).join('')}
+                        ${acts.length === 0 ? '<div class="text-center py-8 text-xs font-medium text-slate-400 border-2 border-dashed border-slate-200 rounded-lg">Nenhuma tarefa</div>' : ''}
+                    </div>
+                </div>`;
+            };
+
+            return `
+            <div class="space-y-6 animate-in">
+                <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                    <h2 class="text-2xl font-bold text-[#192325]">Visão Kanban</h2>
+                    <div class="flex items-center gap-2 bg-white border border-[#ECECEE] p-2 rounded-lg shadow-sm">
+                        <i data-lucide="filter" class="w-4 h-4 text-slate-400"></i>
+                        <select onchange="window.appActions.setKanbanFilter(this.value)" class="text-sm font-bold text-[#192325] outline-none cursor-pointer bg-transparent">
+                            <option value="ALL" ${state.kanbanFilter === 'ALL' ? 'selected' : ''}>Filtrar por Projeto (Todos)</option>
+                            ${state.projects.map(p => `<option value="${p.id}" ${state.kanbanFilter === p.id ? 'selected' : ''}>${p.code || p.id} - ${p.name}</option>`).join('')}
+                        </select>
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                    ${cols.map(renderCol).join('')}
+                </div>
+            </div>`;
+        }
+
+        // --- RENDERIZAÇÃO DE MODAIS ---
+        function renderModals() {
+            const container = document.getElementById('modals-container');
+            let html = '';
+
+            // Modal de Projeto
+            if (state.isProjectModalOpen && state.role === 'Gestor') {
+                html += `
+                <div class="fixed inset-0 bg-[#192325]/80 flex items-center justify-center z-50 p-4 backdrop-blur-sm animate-in">
+                    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl overflow-hidden border-t-4 border-[#FF7500]">
+                        <div class="px-6 py-4 border-b border-[#ECECEE] flex justify-between items-center bg-slate-50">
+                            <h3 class="text-lg font-black text-[#192325] uppercase">Novo Projeto Estratégico</h3>
+                            <button onclick="window.appActions.closeProjectModal()" class="text-slate-400 hover:text-[#FF7500] text-xl">&times;</button>
+                        </div>
+                        <form onsubmit="window.appActions.saveProject(event)" class="p-6 space-y-4">
+                            <div><label class="block text-sm font-bold text-[#192325] mb-1">Nome do Projeto *</label><input required name="name" type="text" class="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-[#FF7500]"></div>
+                            <div class="grid grid-cols-2 gap-4">
+                                <div><label class="block text-sm font-bold text-[#192325] mb-1">Responsável (Owner) *</label><input required name="owner" type="text" class="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-[#FF7500]"></div>
+                                <div><label class="block text-sm font-bold text-[#192325] mb-1">Prioridade</label><select name="priority" class="w-full border border-slate-300 rounded-lg p-2.5 text-sm bg-white outline-none focus:border-[#FF7500]"><option>Baixa</option><option selected>Média</option><option>Alta</option></select></div>
+                            </div>
+                            <div><label class="block text-sm font-bold text-[#192325] mb-1">Descrição</label><textarea name="description" rows="2" class="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-[#FF7500]"></textarea></div>
+                            <div class="grid grid-cols-3 gap-4">
+                                <div><label class="block text-sm font-bold text-[#192325] mb-1">Início Planeado *</label><input required name="plannedStart" type="date" class="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-[#FF7500]"></div>
+                                <div><label class="block text-sm font-bold text-[#192325] mb-1">Fim Planeado *</label><input required name="plannedEnd" type="date" class="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-[#FF7500]"></div>
+                                <div><label class="block text-sm font-bold text-[#192325] mb-1">Valor Previsto (€)</label><input name="plannedValue" type="number" step="0.01" class="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-[#FF7500]"></div>
+                            </div>
+                            <div class="pt-4 flex justify-end gap-3 border-t border-[#ECECEE] mt-6">
+                                <button type="button" onclick="window.appActions.closeProjectModal()" class="px-4 py-2 text-sm font-bold text-slate-500 hover:bg-slate-100 rounded-lg">Cancelar</button>
+                                <button type="submit" class="px-6 py-2 text-sm font-bold text-white rounded-lg bg-[#FF7500]">Gravar Projeto</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>`;
+            }
+
+            // Modal de Atividade
+            if (state.isActivityModalOpen) {
+                const f = state.activityFormState;
+                const isGestorOrNew = (!state.editingActivity || state.role === 'Gestor');
+                
+                html += `
+                <div class="fixed inset-0 bg-[#192325]/80 flex items-center justify-center z-50 p-4 backdrop-blur-sm animate-in">
+                    <div class="bg-white rounded-xl shadow-2xl w-full max-w-3xl overflow-hidden border-t-4 border-[#FF7500]">
+                        <div class="px-6 py-4 border-b border-[#ECECEE] flex justify-between items-center bg-slate-50">
+                            <h3 class="text-lg font-black text-[#192325] uppercase">${state.editingActivity ? 'Atualizar Demanda' : 'Nova Demanda'}</h3>
+                            <button onclick="window.appActions.closeActivityModal()" class="text-slate-400 hover:text-[#FF7500] text-xl">&times;</button>
+                        </div>
+                        <div class="bg-[#192325] text-white px-6 py-3 text-sm flex gap-6">
+                            <p><span class="text-[#FF7500] font-bold">Projeto:</span> ${state.activeProject?.name}</p>
+                            <p><span class="text-[#FF7500] font-bold">Código:</span> ${state.activeProject?.code || state.activeProject?.id}</p>
+                        </div>
+                        <form onsubmit="window.appActions.saveActivity(event)" class="p-6 space-y-5 max-h-[70vh] overflow-y-auto">
+                            ${isGestorOrNew ? `
+                            <div class="space-y-4">
+                                <h4 class="font-black text-[#192325] border-b pb-1">Planeamento da Tarefa</h4>
+                                <div class="grid grid-cols-2 gap-4">
+                                    <div><label class="block text-sm font-bold text-[#192325] mb-1">Tarefa (Nome) *</label><input required name="name" value="${state.editingActivity?.name || ''}" type="text" class="w-full border border-slate-300 rounded-lg p-2 text-sm outline-none focus:border-[#FF7500]"></div>
+                                    <div><label class="block text-sm font-bold text-[#192325] mb-1">Responsável *</label><input required name="assignee" value="${state.editingActivity?.assignee || ''}" type="text" class="w-full border border-slate-300 rounded-lg p-2 text-sm outline-none focus:border-[#FF7500]"></div>
+                                </div>
+                                <div class="grid grid-cols-4 gap-4">
+                                    <div><label class="block text-sm font-bold text-[#192325] mb-1">Início Planeado</label><input name="plannedStart" value="${f.plannedStart || ''}" onchange="window.appActions.handleActivityFormChange(this)" type="date" class="w-full border border-slate-300 rounded-lg p-2 text-sm outline-none focus:border-[#FF7500]"></div>
+                                    <div><label class="block text-sm font-bold text-[#192325] mb-1">Fim Planeado</label><input name="plannedEnd" value="${f.plannedEnd || ''}" onchange="window.appActions.handleActivityFormChange(this)" type="date" class="w-full border border-slate-300 rounded-lg p-2 text-sm outline-none focus:border-[#FF7500]"></div>
+                                    <div><label class="block text-sm font-bold text-slate-500 mb-1">Dias (Auto)</label><input name="plannedDays" value="${f.plannedDays || ''}" readonly type="number" class="w-full border border-slate-200 bg-slate-50 rounded-lg p-2 text-sm text-slate-500 font-bold outline-none"></div>
+                                    <div><label class="block text-sm font-bold text-[#192325] mb-1">Previsto (€)</label><input name="plannedValue" value="${state.editingActivity?.plannedValue || ''}" type="number" step="0.01" class="w-full border border-slate-300 rounded-lg p-2 text-sm outline-none focus:border-[#FF7500]"></div>
+                                </div>
+                            </div>
+                            ` : `
+                            <div class="bg-[#ECECEE]/50 p-4 rounded-lg border border-[#ECECEE]">
+                                <p class="text-sm text-[#192325] mb-1">Tarefa: <span class="font-black">${state.editingActivity.name}</span></p>
+                                <p class="text-sm text-[#192325]">Responsável: <span class="font-black">${state.editingActivity.assignee}</span></p>
+                                <p class="text-xs text-slate-500 mt-2">Como executor, pode atualizar apenas o status abaixo.</p>
+                            </div>
+                            `}
+                            
+                            <div class="pt-2">
+                                <h4 class="font-black text-[#FF7500] border-b border-[#ECECEE] pb-1 mb-4">Execução Real</h4>
+                                <div class="grid grid-cols-2 gap-4 mb-4">
+                                    <div>
+                                        <label class="block text-sm font-bold text-[#192325] mb-1">Finalizado (%) *Muda Status Aut.</label>
+                                        <div class="flex items-center gap-2">
+                                            <input name="progress" value="${f.progress !== undefined ? f.progress : 0}" onchange="window.appActions.handleActivityFormChange(this)" type="number" min="0" max="100" class="w-full border border-slate-300 rounded-lg p-2 text-sm outline-none focus:border-[#FF7500] font-bold text-blue-600">
+                                            <span class="font-bold text-slate-400">%</span>
+                                        </div>
+                                    </div>
+                                    <div>
+                                        <label class="block text-sm font-bold text-[#192325] mb-1">Status (Auto)</label>
+                                        <select name="status" onchange="window.appActions.handleActivityFormChange(this)" class="w-full border border-slate-300 rounded-lg p-2 text-sm bg-white outline-none focus:border-[#FF7500] font-semibold">
+                                            <option value="Não iniciado" ${f.status === 'Não iniciado' ? 'selected' : ''}>Não iniciado</option>
+                                            <option value="Em andamento" ${f.status === 'Em andamento' ? 'selected' : ''}>Em andamento</option>
+                                            <option value="Concluído" ${f.status === 'Concluído' ? 'selected' : ''}>Concluído</option>
+                                            <option value="Concluído com atraso" ${f.status === 'Concluído com atraso' ? 'selected' : ''}>Concluído com atraso</option>
+                                            <option value="Atrasado" ${f.status === 'Atrasado' ? 'selected' : ''}>Atrasado</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <div class="grid grid-cols-2 gap-4 mb-4">
+                                    <div><label class="block text-sm font-bold text-slate-500 mb-1">Início Real (Auto)</label><input name="actualStart" value="${f.actualStart || ''}" onchange="window.appActions.handleActivityFormChange(this)" type="date" class="w-full border border-slate-300 rounded-lg p-2 text-sm outline-none focus:border-[#FF7500]"></div>
+                                    <div><label class="block text-sm font-bold text-slate-500 mb-1">Fim Real (Auto)</label><input name="actualEnd" value="${f.actualEnd || ''}" onchange="window.appActions.handleActivityFormChange(this)" type="date" class="w-full border border-slate-300 rounded-lg p-2 text-sm outline-none focus:border-[#FF7500] font-bold text-green-600"></div>
+                                </div>
+                                <div><label class="block text-sm font-bold text-[#192325] mb-1">Valor Gasto (€)</label><input name="spentValue" value="${state.editingActivity?.spentValue || 0}" type="number" step="0.01" class="w-full sm:w-1/3 border border-slate-300 rounded-lg p-2 text-sm outline-none focus:border-[#FF7500]"></div>
+                            </div>
+                            <div class="pt-4 flex justify-end gap-3 border-t border-[#ECECEE] mt-6">
+                                <button type="button" onclick="window.appActions.closeActivityModal()" class="px-4 py-2 text-sm font-bold text-slate-500 hover:bg-slate-100 rounded-lg">Cancelar</button>
+                                <button type="submit" class="px-6 py-2 text-sm font-bold text-white rounded-lg bg-[#FF7500] hover:bg-[#E66A00]">Gravar Atualizações</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>`;
+            }
+
+            container.innerHTML = html;
+            lucide.createIcons();
+        }
+
+        // --- RENDERIZAÇÃO PRINCIPAL ---
+        function renderApp() {
+            const appDiv = document.getElementById('app');
+
+            if (state.loading) {
+                appDiv.innerHTML = `<div class="flex w-full items-center justify-center h-screen bg-[#ECECEE] text-[#192325] font-bold text-xl">A iniciar G30 Intelligence...</div>`;
+                return;
+            }
+
+            let mainContentHtml = '';
+            let headerTitle = '';
+            if (state.currentView === 'dashboard') { mainContentHtml = renderDashboard(); headerTitle = 'Visão Executiva (Dashboard)'; }
+            else if (state.currentView === 'projects') { mainContentHtml = renderProjects(); headerTitle = 'Gestão de Projetos'; }
+            else if (state.currentView === 'projectDetails') { mainContentHtml = renderProjectDetails(); headerTitle = 'Detalhes do Projeto'; }
+            else if (state.currentView === 'kanban') { mainContentHtml = renderKanban(); headerTitle = 'Visão Kanban (Demandas)'; }
+
+            appDiv.innerHTML = `
+                <!-- SIDEBAR -->
+                <div class="w-64 flex flex-col shrink-0 bg-[#192325]">
+                    <div class="p-6 pb-2 border-b border-slate-700/50">
+                        <div class="h-16 flex items-center justify-start mb-2">
+                            <span class="text-3xl font-black italic tracking-tighter text-[#FF7500]">G30</span>
+                        </div>
+                    </div>
+                    <nav class="flex-1 px-4 py-6 space-y-2">
+                        <button onclick="window.appActions.setView('dashboard')" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-bold ${state.currentView === 'dashboard' ? 'bg-[#FF7500] text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"><i data-lucide="layout-dashboard" class="w-5 h-5"></i> Dashboard</button>
+                        <button onclick="window.appActions.setView('projects')" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-bold ${['projects', 'projectDetails'].includes(state.currentView) ? 'bg-[#FF7500] text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"><i data-lucide="folder-kanban" class="w-5 h-5"></i> Projetos</button>
+                        <button onclick="window.appActions.setView('kanban')" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-bold ${state.currentView === 'kanban' ? 'bg-[#FF7500] text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"><i data-lucide="check-square" class="w-5 h-5"></i> Visão Kanban</button>
+                    </nav>
+                    <div class="p-4 border-t border-slate-700/50">
+                        <div class="flex items-center gap-3 px-3 py-2">
+                            <div class="w-10 h-10 rounded-full flex items-center justify-center font-bold text-white bg-[#FF7500] shadow-md"><i data-lucide="users" class="w-5 h-5"></i></div>
+                            <div class="text-sm">
+                                <p class="text-white font-bold">Utilizador G30</p>
+                                <select onchange="window.appActions.setRole(this.value)" class="bg-transparent text-xs font-semibold text-slate-400 outline-none cursor-pointer mt-0.5 hover:text-white">
+                                    <option value="Gestor" class="text-black" ${state.role === 'Gestor' ? 'selected' : ''}>Perfil: Gestor</option>
+                                    <option value="Executor" class="text-black" ${state.role === 'Executor' ? 'selected' : ''}>Perfil: Executor</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- MAIN CONTENT -->
+                <div class="flex-1 flex flex-col overflow-hidden">
+                    <header class="h-20 bg-white border-b border-[#ECECEE] flex items-center justify-between px-8 shrink-0">
+                        <h2 class="text-xl font-black text-[#192325] uppercase tracking-wide">${headerTitle}</h2>
+                        <button onclick="window.appActions.exportCSV()" class="flex items-center gap-2 text-sm text-[#192325] font-bold px-4 py-2 rounded-lg border-2 border-[#192325] hover:bg-[#192325] hover:text-white transition-colors">
+                            <i data-lucide="download" class="w-4 h-4"></i> Exportar Base (CSV)
+                        </button>
+                    </header>
+                    <main class="flex-1 overflow-auto p-8">
+                        <div class="max-w-6xl mx-auto">${mainContentHtml}</div>
+                    </main>
+                </div>
+            `;
+            
+            lucide.createIcons();
+            renderModals(); // Atualiza modais se necessário
+        }
+
+    </script>
+</body>
+</html>
